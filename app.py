@@ -3,6 +3,7 @@ from groq import Groq
 import os, re, io, base64, hashlib
 import fitz
 import docx
+from pptx import Presentation
 
 st.set_page_config(page_title="بيان", layout="centered", page_icon="📖")
 
@@ -28,7 +29,6 @@ def ocr_page(img_bytes):
     return res.choices[0].message.content or ""
 
 def expand_query(query):
-    # يطلع مرادفات وترجمات واختصارات لنفس المعنى، عشان البحث يلقى الصفحة
     try:
         res = client.chat.completions.create(
             model=TEXT_MODEL, temperature=0, max_tokens=300,
@@ -65,6 +65,36 @@ def read_pdf(data, bar, name):
         pages.append((i + 1, text))
     return pages
 
+def read_pptx(data, bar, name):
+    prs = Presentation(io.BytesIO(data))
+    pages = []
+    total = len(prs.slides)
+    for i, slide in enumerate(prs.slides):
+        bar.progress((i + 1) / max(total, 1), text=f"يقرأ {name} — شريحة {i+1} من {total}")
+        parts = []
+        for shape in slide.shapes:
+            if shape.has_text_frame and shape.text.strip():
+                parts.append(shape.text.strip())
+            if shape.has_table:
+                for row in shape.table.rows:
+                    parts.append(" | ".join(c.text for c in row.cells))
+            # صور داخل الشريحة فيها كلام أو كود
+            if shape.shape_type == 13:  # صورة
+                try:
+                    txt = ocr_page(shape.image.blob).strip()
+                    if len(txt) > 20:
+                        parts.append(txt)
+                except Exception:
+                    pass
+        # ملاحظات المحاضر تحت الشريحة
+        if slide.has_notes_slide:
+            notes = slide.notes_slide.placeholders[1].text.strip() \
+                if len(slide.notes_slide.placeholders) > 1 else ""
+            if notes:
+                parts.append(notes)
+        pages.append((i + 1, "\n".join(parts)))
+    return pages
+
 def read_docx(data):
     d = docx.Document(io.BytesIO(data))
     parts = [p.text for p in d.paragraphs if p.text.strip()]
@@ -93,24 +123,20 @@ STOP = {"وش","ما","هو","هي","في","من","الى","على","التي","
 
 def search(query, chunks, extra_terms=None, top=15):
     words = [w for w in re.findall(r"\w+", normalize(query)) if len(w) > 2 and w not in STOP]
-    # كلمات المرادفات تنفكك لكلمات مفردة بعد
     extra_words = []
     for term in (extra_terms or []):
         extra_words += [w for w in re.findall(r"\w+", normalize(term)) if len(w) > 2 and w not in STOP]
     extra_words = [w for w in dict.fromkeys(extra_words) if w not in words]
-
     if not words and not extra_words:
         return chunks[:top]
-
     scored = []
     for c in chunks:
         t = normalize(c["text"])
         score = 0
-        for w in words:        # كلمات سؤالك الأصلية وزنها أعلى
+        for w in words:
             score += t.count(w) * 3 + (t.count(w[:4]) if len(w) > 4 else 0)
-        for w in extra_words:  # المرادفات وزنها أقل شوي
+        for w in extra_words:
             score += t.count(w) * 2 + (t.count(w[:4]) if len(w) > 4 else 0)
-        # عبارة كاملة من المرادفات تطابق النص، هذي علامة قوية
         for term in (extra_terms or []):
             if len(term) > 4 and normalize(term) in t:
                 score += 15
@@ -133,7 +159,7 @@ st.markdown("""
 
 uploaded_files = st.file_uploader(
     "ارفع مذكراتك، لين 5 أو أكثر",
-    type=["pdf", "docx", "txt", "png", "jpg", "jpeg", "webp"],
+    type=["pdf", "pptx", "docx", "txt", "png", "jpg", "jpeg", "webp"],
     accept_multiple_files=True,
     label_visibility="collapsed",
     key=f"uploader_{st.session_state.uploader_key}",
@@ -150,6 +176,8 @@ for uploaded in (uploaded_files or []):
         if low.endswith(".pdf"):
             pages = read_pdf(data, bar, uploaded.name)
             st.session_state.pdf_data[uploaded.name] = data
+        elif low.endswith(".pptx"):
+            pages = read_pptx(data, bar, uploaded.name)
         elif low.endswith(".docx"):
             pages = read_docx(data)
         elif low.endswith((".png", ".jpg", ".jpeg", ".webp")):
@@ -170,7 +198,7 @@ if st.session_state.files:
     with st.expander("👀 شوف وش قرأ من مذكراتك بالضبط"):
         chosen = st.selectbox("المذكرة", names)
         pages = next(f["pages"] for f in st.session_state.files.values() if f["name"] == chosen)
-        page_no = st.selectbox("الصفحة", [p for p, _ in pages])
+        page_no = st.selectbox("الصفحة / الشريحة", [p for p, _ in pages])
         st.markdown(dict(pages)[page_no] or "— فاضية —")
 
 for m in st.session_state.chat:
@@ -194,14 +222,15 @@ if query:
         if terms:
             st.caption("🔎 دوّر بعد عن: " + "، ".join(terms[:12]))
         found = search(query, st.session_state.chunks, extra_terms=terms)
-        context = "\n\n".join(f"[{c['source']} — صفحة {c['page']}]\n{c['text']}" for c in found) \
+        context = "\n\n".join(f"[{c['source']} — شريحة/صفحة {c['page']}]\n{c['text']}" for c in found) \
                   or "لا توجد نتائج مطابقة."
         system = (
             "أنت بيان، ترد بالعربي. جاوب فقط من مقتطفات المذكرات المرفقة حرفياً بالمعنى، "
             "ولا تستخدم أي معلومة خارجية ولا تكمل من عندك أبداً، حتى لو تعرف الجواب. "
             "انتبه: السؤال ممكن يكون بصياغة مختلفة عن المذكرة لكن نفس المعنى، فدوّر على المعنى مو الكلمة. "
+            "اذا فيه كود في المقتطفات، اكتبه كما هو بدون تغيير. "
             "اذا الجواب موجود في أكثر من مذكرة، اذكرهم كلهم وقارن بينهم اذا اختلفوا. "
-            "اذكر اسم المذكرة ورقم الصفحة بعد كل معلومة مثل [مذكرة الشبكات — صفحة 5]. "
+            "اذكر اسم المذكرة ورقم الشريحة أو الصفحة بعد كل معلومة مثل [PLSQL_1_1.pptx — شريحة 5]. "
             "اذا الجواب مو موجود في المقتطفات قل بالضبط: غير موجودة في المذكرات. "
             f"{extra}"
         )
@@ -226,13 +255,18 @@ if query:
                 shown = []
                 for c in found:
                     key = (c["source"], c["page"])
-                    if key not in shown and c["source"] in st.session_state.pdf_data:
+                    if key not in shown:
                         shown.append(key)
                 for source, pno in shown[:3]:
-                    with st.expander(f"📄 {source} — صفحة {pno}"):
-                        doc = fitz.open(stream=st.session_state.pdf_data[source], filetype="pdf")
-                        pix = doc[pno - 1].get_pixmap(dpi=150)
-                        st.image(pix.tobytes("png"))
+                    with st.expander(f"📄 {source} — شريحة/صفحة {pno}"):
+                        if source in st.session_state.pdf_data:
+                            doc = fitz.open(stream=st.session_state.pdf_data[source], filetype="pdf")
+                            pix = doc[pno - 1].get_pixmap(dpi=150)
+                            st.image(pix.tobytes("png"))
+                        else:
+                            pages = next((f["pages"] for f in st.session_state.files.values()
+                                          if f["name"] == source), [])
+                            st.markdown(dict(pages).get(pno, "— فاضية —"))
     except Exception as e:
         st.error(f"خطأ: {e}")
 
