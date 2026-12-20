@@ -1,5 +1,5 @@
 streamlit
 groq
-Pillow
 PyMuPDF
 python-docx
+python-pptx
