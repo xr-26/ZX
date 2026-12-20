@@ -27,6 +27,25 @@ def ocr_page(img_bytes):
         ]}])
     return res.choices[0].message.content or ""
 
+def expand_query(query):
+    # يطلع مرادفات وترجمات واختصارات لنفس المعنى، عشان البحث يلقى الصفحة
+    try:
+        res = client.chat.completions.create(
+            model=TEXT_MODEL, temperature=0, max_tokens=300,
+            messages=[
+                {"role": "system", "content":
+                 "أنت محرك بحث. المستخدم بيعطيك سؤال، وانت ترجع فقط قائمة كلمات مفتاحية "
+                 "مفصولة بفاصلة، تشمل: كلمات السؤال المهمة، مرادفاتها بالعربي، "
+                 "ترجمتها بالإنجليزي، اختصاراتها، والمصطلحات المرتبطة بها مباشرة. "
+                 "بدون شرح وبدون ترقيم وبدون جمل. مثال: شبكة محلية, LAN, Local Area Network"},
+                {"role": "user", "content": query},
+            ])
+        raw = res.choices[0].message.content or ""
+        terms = [t.strip() for t in re.split(r"[,\n،]", raw) if len(t.strip()) > 2]
+        return terms[:25]
+    except Exception:
+        return []
+
 def text_is_broken(text):
     t = text.strip()
     if len(t) < 30:
@@ -34,11 +53,11 @@ def text_is_broken(text):
     weird = sum(1 for c in t if c in "[STRIPPED 3 bytes]□■●◆" or "\ufb50" <= c <= "\ufeff")
     return weird / max(len(t), 1) > 0.05
 
-def read_pdf(data, bar):
+def read_pdf(data, bar, name):
     doc = fitz.open(stream=data, filetype="pdf")
     pages = []
     for i, page in enumerate(doc):
-        bar.progress((i + 1) / len(doc), text=f"يقرأ صفحة {i+1} من {len(doc)}")
+        bar.progress((i + 1) / len(doc), text=f"يقرأ {name} — صفحة {i+1} من {len(doc)}")
         text = page.get_text("text", sort=True).strip()
         if text_is_broken(text):
             pix = page.get_pixmap(dpi=200)
@@ -54,7 +73,7 @@ def read_docx(data):
             parts.append(" | ".join(c.text for c in row.cells))
     return [(1, "\n".join(parts))]
 
-def make_chunks(pages):
+def make_chunks(source, pages):
     chunks = []
     for page_no, text in pages:
         clean = re.sub(r"[ \t]+", " ", text).strip()
@@ -62,7 +81,7 @@ def make_chunks(pages):
         while start < len(clean):
             piece = clean[start:start+1200]
             if len(piece) > 30:
-                chunks.append({"page": page_no, "text": piece})
+                chunks.append({"source": source, "page": page_no, "text": piece})
             start += 1000
     return chunks
 
@@ -70,23 +89,37 @@ def normalize(s):
     s = re.sub(r"[ً-ٰٟ]", "", s)
     return s.replace("أ","ا").replace("إ","ا").replace("آ","ا").replace("ة","ه").replace("ى","ي").lower()
 
-STOP = {"وش","ما","هو","هي","في","من","الى","على","التي","الذي","هذا","هذه","عرف","اشرح","اذكر","عدد","قارن","بين","لماذا","كيف","متى"}
+STOP = {"وش","ما","هو","هي","في","من","الى","على","التي","الذي","هذا","هذه","عرف","اشرح","اذكر","عدد","قارن","بين","لماذا","كيف","متى","حل","السؤال"}
 
-def search(query, chunks, top=12):
+def search(query, chunks, extra_terms=None, top=15):
     words = [w for w in re.findall(r"\w+", normalize(query)) if len(w) > 2 and w not in STOP]
-    if not words:
+    # كلمات المرادفات تنفكك لكلمات مفردة بعد
+    extra_words = []
+    for term in (extra_terms or []):
+        extra_words += [w for w in re.findall(r"\w+", normalize(term)) if len(w) > 2 and w not in STOP]
+    extra_words = [w for w in dict.fromkeys(extra_words) if w not in words]
+
+    if not words and not extra_words:
         return chunks[:top]
+
     scored = []
     for c in chunks:
         t = normalize(c["text"])
-        score = sum(t.count(w) * 3 + (t.count(w[:4]) if len(w) > 4 else 0) for w in words)
+        score = 0
+        for w in words:        # كلمات سؤالك الأصلية وزنها أعلى
+            score += t.count(w) * 3 + (t.count(w[:4]) if len(w) > 4 else 0)
+        for w in extra_words:  # المرادفات وزنها أقل شوي
+            score += t.count(w) * 2 + (t.count(w[:4]) if len(w) > 4 else 0)
+        # عبارة كاملة من المرادفات تطابق النص، هذي علامة قوية
+        for term in (extra_terms or []):
+            if len(term) > 4 and normalize(term) in t:
+                score += 15
         if score:
             scored.append((score, c))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [c for _, c in scored[:top]]
 
-for k, v in [("chat", []), ("chunks", []), ("pages", []), ("file_id", None),
-             ("file_name", None), ("pdf_data", None)]:
+for k, v in [("chat", []), ("chunks", []), ("files", {}), ("pdf_data", {}), ("uploader_key", 0)]:
     if k not in st.session_state:
         st.session_state[k] = v
 
@@ -98,50 +131,54 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-uploaded = st.file_uploader("ارفع مذكرتك", type=["pdf", "docx", "txt", "png", "jpg", "jpeg", "webp"],
-                            label_visibility="collapsed")
+uploaded_files = st.file_uploader(
+    "ارفع مذكراتك، لين 5 أو أكثر",
+    type=["pdf", "docx", "txt", "png", "jpg", "jpeg", "webp"],
+    accept_multiple_files=True,
+    label_visibility="collapsed",
+    key=f"uploader_{st.session_state.uploader_key}",
+)
 
-if uploaded:
+for uploaded in (uploaded_files or []):
     data = uploaded.getvalue()
     file_id = hashlib.md5(data).hexdigest()
-    if file_id != st.session_state.file_id:
-        st.session_state.pdf_data = data if uploaded.name.lower().endswith(".pdf") else None
-        bar = st.progress(0, text="يقرأ المذكرة...")
-        try:
-            low = uploaded.name.lower()
-            if low.endswith(".pdf"):
-                pages = read_pdf(data, bar)
-            elif low.endswith(".docx"):
-                pages = read_docx(data)
-            elif low.endswith((".png", ".jpg", ".jpeg", ".webp")):
-                pages = [(1, ocr_page(data))]
-            else:
-                pages = [(1, data.decode("utf-8", errors="ignore"))]
-            st.session_state.pages = pages
-            st.session_state.chunks = make_chunks(pages)
-            st.session_state.file_id = file_id
-            st.session_state.file_name = uploaded.name
-            st.session_state.chat = []
-        except Exception as e:
-            st.error(f"تعثر في القراءة: {e}")
-        bar.empty()
+    if file_id in st.session_state.files:
+        continue
+    bar = st.progress(0, text=f"يقرأ {uploaded.name}...")
+    try:
+        low = uploaded.name.lower()
+        if low.endswith(".pdf"):
+            pages = read_pdf(data, bar, uploaded.name)
+            st.session_state.pdf_data[uploaded.name] = data
+        elif low.endswith(".docx"):
+            pages = read_docx(data)
+        elif low.endswith((".png", ".jpg", ".jpeg", ".webp")):
+            pages = [(1, ocr_page(data))]
+        else:
+            pages = [(1, data.decode("utf-8", errors="ignore"))]
+        st.session_state.files[file_id] = {"name": uploaded.name, "pages": pages}
+        st.session_state.chunks.extend(make_chunks(uploaded.name, pages))
+        st.toast(f"✅ {uploaded.name} جاهزة")
+    except Exception as e:
+        st.error(f"تعثر في {uploaded.name}: {e}")
+    bar.empty()
 
-if st.session_state.file_name:
-    empty = [p for p, t in st.session_state.pages if len(t.strip()) < 30]
-    st.success(f"📖 {st.session_state.file_name} — {len(st.session_state.pages)} صفحة، "
-               f"{len(st.session_state.chunks)} جزء")
-    if empty:
-        st.warning(f"انتبه: الصفحات {empty} طلعت شبه فاضية، يمكنها صور بدون كلام أو قراءتها فشلت.")
-    with st.expander("👀 شوف وش قرأ من مذكرتك بالضبط"):
-        page_no = st.selectbox("الصفحة", [p for p, _ in st.session_state.pages])
-        st.markdown(dict(st.session_state.pages)[page_no] or "— فاضية —")
+if st.session_state.files:
+    names = [f["name"] for f in st.session_state.files.values()]
+    st.success(f"📚 {len(names)} مذكرة: " + "، ".join(names) +
+               f" — {len(st.session_state.chunks)} جزء جاهز للبحث")
+    with st.expander("👀 شوف وش قرأ من مذكراتك بالضبط"):
+        chosen = st.selectbox("المذكرة", names)
+        pages = next(f["pages"] for f in st.session_state.files.values() if f["name"] == chosen)
+        page_no = st.selectbox("الصفحة", [p for p, _ in pages])
+        st.markdown(dict(pages)[page_no] or "— فاضية —")
 
 for m in st.session_state.chat:
     with st.chat_message(m["role"]):
         st.markdown(m["content"])
 
 mode = st.radio(" ", ["📖 تفصيلي", "✂️ مختصر", "⚖️ متوسط"], horizontal=True, label_visibility="collapsed")
-query = st.chat_input("اسأل من المذكرة...")
+query = st.chat_input("اسأل بصياغتك، وبيان يدور بالمعنى...")
 
 if query:
     st.session_state.chat.append({"role": "user", "content": query})
@@ -152,16 +189,23 @@ if query:
     found = []
 
     if st.session_state.chunks:
-        found = search(query, st.session_state.chunks)
-        context = "\n\n".join(f"[صفحة {c['page']}]\n{c['text']}" for c in found) or "لا توجد نتائج مطابقة."
+        with st.spinner("بيان يفهم سؤالك ويدور بالمعنى..."):
+            terms = expand_query(query)
+        if terms:
+            st.caption("🔎 دوّر بعد عن: " + "، ".join(terms[:12]))
+        found = search(query, st.session_state.chunks, extra_terms=terms)
+        context = "\n\n".join(f"[{c['source']} — صفحة {c['page']}]\n{c['text']}" for c in found) \
+                  or "لا توجد نتائج مطابقة."
         system = (
-            "أنت بيان، ترد بالعربي. جاوب فقط من مقتطفات المذكرة المرفقة حرفياً بالمعنى، "
+            "أنت بيان، ترد بالعربي. جاوب فقط من مقتطفات المذكرات المرفقة حرفياً بالمعنى، "
             "ولا تستخدم أي معلومة خارجية ولا تكمل من عندك أبداً، حتى لو تعرف الجواب. "
-            "اذكر رقم الصفحة بعد كل معلومة مثل [صفحة 5]. "
-            "اذا الجواب مو موجود في المقتطفات قل بالضبط: غير موجودة في المذكرة. "
+            "انتبه: السؤال ممكن يكون بصياغة مختلفة عن المذكرة لكن نفس المعنى، فدوّر على المعنى مو الكلمة. "
+            "اذا الجواب موجود في أكثر من مذكرة، اذكرهم كلهم وقارن بينهم اذا اختلفوا. "
+            "اذكر اسم المذكرة ورقم الصفحة بعد كل معلومة مثل [مذكرة الشبكات — صفحة 5]. "
+            "اذا الجواب مو موجود في المقتطفات قل بالضبط: غير موجودة في المذكرات. "
             f"{extra}"
         )
-        user_msg = f"مقتطفات من المذكرة:\n{context}\n\nالسؤال: {query}"
+        user_msg = f"مقتطفات من المذكرات:\n{context}\n\nالسؤال: {query}"
         temp = 0.1
     else:
         system = f"أنت بيان، ترد بالعربي. {extra}"
@@ -169,7 +213,7 @@ if query:
 
     try:
         with st.chat_message("assistant"):
-            with st.spinner("بيان يدور في المذكرة..."):
+            with st.spinner("بيان يطلع لك الحل..."):
                 res = client.chat.completions.create(
                     model=TEXT_MODEL,
                     messages=[{"role": "system", "content": system},
@@ -179,23 +223,23 @@ if query:
                 st.markdown(ans)
                 st.session_state.chat.append({"role": "assistant", "content": ans})
 
-                if found and st.session_state.pdf_data:
-                    page_numbers = []
-                    for c in found:
-                        if c["page"] not in page_numbers:
-                            page_numbers.append(c["page"])
-                    doc = fitz.open(stream=st.session_state.pdf_data, filetype="pdf")
-                    for pno in page_numbers[:3]:
-                        with st.expander(f"📄 صفحة {pno} من المذكرة"):
-                            pix = doc[pno - 1].get_pixmap(dpi=150)
-                            st.image(pix.tobytes("png"))
+                shown = []
+                for c in found:
+                    key = (c["source"], c["page"])
+                    if key not in shown and c["source"] in st.session_state.pdf_data:
+                        shown.append(key)
+                for source, pno in shown[:3]:
+                    with st.expander(f"📄 {source} — صفحة {pno}"):
+                        doc = fitz.open(stream=st.session_state.pdf_data[source], filetype="pdf")
+                        pix = doc[pno - 1].get_pixmap(dpi=150)
+                        st.image(pix.tobytes("png"))
     except Exception as e:
         st.error(f"خطأ: {e}")
 
-if st.button("🗑️ مسح"):
-    for k in ["chat", "chunks", "pages"]:
-        st.session_state[k] = []
-    st.session_state.file_id = None
-    st.session_state.file_name = None
-    st.session_state.pdf_data = None
+if st.button("🗑️ مسح كل شي"):
+    st.session_state.chat = []
+    st.session_state.chunks = []
+    st.session_state.files = {}
+    st.session_state.pdf_data = {}
+    st.session_state.uploader_key += 1
     st.rerun()
