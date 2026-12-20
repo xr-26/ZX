@@ -150,7 +150,8 @@ for k, v in [("chat", []), ("chunks", []), ("files", {}), ("pdf_data", {}), ("up
         st.session_state[k] = v
 
 st.markdown("""
-<style>header{visibility:hidden}#MainMenu{visibility:hidden}</style>
+<style>header{visibility:hidden}#MainMenu{visibility:hidden}[data-testid="stChatMessage"]{direction:rtl;text-align:right}
+[data-testid="stChatMessage"] code,[data-testid="stChatMessage"] pre{direction:ltr;text-align:left}</style>
 <div style='text-align:center;margin-bottom:10px'>
     <h1 style='font-size:90px;font-weight:950;margin:0;color:#34D399'>بيان</h1>
     <p style='color:#9CA3AF;font-weight:700'>مساعدك التقني</p>
