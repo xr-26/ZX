@@ -13,7 +13,7 @@ if not api_key:
 client = Groq(api_key=api_key)
 
 TEXT_MODEL = "openai/gpt-oss-20b"
-VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+VISION_MODEL = "qwen/qwen3.8-27b"
 
 def ocr_page(img_bytes):
     b64 = base64.b64encode(img_bytes).decode()
@@ -50,7 +50,7 @@ def text_is_broken(text):
     t = text.strip()
     if len(t) < 30:
         return True
-    weird = sum(1 for c in t if c in "[STRIPPED 3 bytes]□■●◆" or "\ufb50" <= c <= "\ufeff")
+    weird = sum(1 for c in t if c in "\ufffd□■●◆" or "\ufb50" <= c <= "\ufeff")
     return weird / max(len(t), 1) > 0.05
 
 def read_pdf(data, bar, name):
