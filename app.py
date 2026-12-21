@@ -78,15 +78,13 @@ def read_pptx(data, bar, name):
             if shape.has_table:
                 for row in shape.table.rows:
                     parts.append(" | ".join(c.text for c in row.cells))
-            # صور داخل الشريحة فيها كلام أو كود
-            if shape.shape_type == 13:  # صورة
+            if shape.shape_type == 13:
                 try:
                     txt = ocr_page(shape.image.blob).strip()
                     if len(txt) > 20:
                         parts.append(txt)
                 except Exception:
                     pass
-        # ملاحظات المحاضر تحت الشريحة
         if slide.has_notes_slide:
             notes = slide.notes_slide.placeholders[1].text.strip() \
                 if len(slide.notes_slide.placeholders) > 1 else ""
@@ -142,6 +140,8 @@ def search(query, chunks, extra_terms=None, top=15):
                 score += 15
         if score:
             scored.append((score, c))
+    if not scored:
+        return chunks[:top]
     scored.sort(key=lambda x: x[0], reverse=True)
     return [c for _, c in scored[:top]]
 
@@ -206,6 +206,7 @@ for m in st.session_state.chat:
     with st.chat_message(m["role"]):
         st.markdown(m["content"])
 
+source_mode = st.radio(" ", ["📚 من المذكرات", "🧮 حل أسئلة"], horizontal=True, label_visibility="collapsed")
 mode = st.radio(" ", ["📖 تفصيلي", "✂️ مختصر", "⚖️ متوسط"], horizontal=True, label_visibility="collapsed")
 query = st.chat_input("اسأل بصياغتك، وبيان يدور بالمعنى...")
 
@@ -215,28 +216,42 @@ if query:
         st.markdown(query)
 
     extra = "اختصر." if "مختصر" in mode else "توازن." if "متوسط" in mode else "بتفصيل."
+    solve = "حل" in source_mode
     found = []
 
     if st.session_state.chunks:
-        with st.spinner("بيان يفهم سؤالك ويدور بالمعنى..."):
-            terms = expand_query(query)
-        if terms:
-            st.caption("🔎 دوّر بعد عن: " + "، ".join(terms[:12]))
-        found = search(query, st.session_state.chunks, extra_terms=terms)
+        if solve:
+            found = st.session_state.chunks[:15]
+        else:
+            with st.spinner("بيان يفهم سؤالك ويدور بالمعنى..."):
+                terms = expand_query(query)
+            if terms:
+                st.caption("🔎 دوّر بعد عن: " + "، ".join(terms[:12]))
+            found = search(query, st.session_state.chunks, extra_terms=terms)
         context = "\n\n".join(f"[{c['source']} — شريحة/صفحة {c['page']}]\n{c['text']}" for c in found) \
                   or "لا توجد نتائج مطابقة."
-        system = (
-            "أنت بيان، ترد بالعربي. جاوب فقط من مقتطفات المذكرات المرفقة حرفياً بالمعنى، "
-            "ولا تستخدم أي معلومة خارجية ولا تكمل من عندك أبداً، حتى لو تعرف الجواب. "
-            "انتبه: السؤال ممكن يكون بصياغة مختلفة عن المذكرة لكن نفس المعنى، فدوّر على المعنى مو الكلمة. "
-            "اذا فيه كود في المقتطفات، اكتبه كما هو بدون تغيير. "
-            "اذا الجواب موجود في أكثر من مذكرة، اذكرهم كلهم وقارن بينهم اذا اختلفوا. "
-            "اذكر اسم المذكرة ورقم الشريحة أو الصفحة بعد كل معلومة مثل [PLSQL_1_1.pptx — شريحة 5]. "
-            "اذا الجواب مو موجود في المقتطفات قل بالضبط: غير موجودة في المذكرات. "
-            f"{extra}"
-        )
+        if solve:
+            system = (
+                "أنت بيان، ترد بالعربي. المقتطفات المرفقة فيها سؤال أو تمرين، "
+                "حله بنفسك حل كامل وصحيح، واشرح الخطوات باختصار. "
+                "اذا فيه كود مطلوب اكتبه كامل جاهز للنسخ. "
+                "لا تقل غير موجودة في المذكرات أبداً. "
+                f"{extra}"
+            )
+            temp = 0.2
+        else:
+            system = (
+                "أنت بيان، ترد بالعربي. جاوب فقط من مقتطفات المذكرات المرفقة حرفياً بالمعنى، "
+                "ولا تستخدم أي معلومة خارجية ولا تكمل من عندك أبداً، حتى لو تعرف الجواب. "
+                "انتبه: السؤال ممكن يكون بصياغة مختلفة عن المذكرة لكن نفس المعنى، فدوّر على المعنى مو الكلمة. "
+                "اذا فيه كود في المقتطفات، اكتبه كما هو بدون تغيير. "
+                "اذا الجواب موجود في أكثر من مذكرة، اذكرهم كلهم وقارن بينهم اذا اختلفوا. "
+                "اذكر اسم المذكرة ورقم الشريحة أو الصفحة بعد كل معلومة مثل [PLSQL_1_1.pptx — شريحة 5]. "
+                "اذا الجواب مو موجود في المقتطفات قل بالضبط: غير موجودة في المذكرات. "
+                f"{extra}"
+            )
+            temp = 0.1
         user_msg = f"مقتطفات من المذكرات:\n{context}\n\nالسؤال: {query}"
-        temp = 0.1
     else:
         system = f"أنت بيان، ترد بالعربي. {extra}"
         user_msg, temp = query, 0.5
