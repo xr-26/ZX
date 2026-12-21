@@ -18,7 +18,7 @@ VISION_MODEL = "qwen/qwen3.8-27b"
 def ocr_page(img_bytes):
     b64 = base64.b64encode(img_bytes).decode()
     res = client.chat.completions.create(
-        model=VISION_MODEL, temperature=0, max_tokens=4096,
+        model=VISION_MODEL, temperature=0, max_tokens=900,
         messages=[{"role": "user", "content": [
             {"type": "text", "text":
              "انسخ محتوى هذه الصفحة حرفياً كما هو بالضبط، بدون شرح وبدون اختصار وبدون إضافة. "
